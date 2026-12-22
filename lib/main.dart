@@ -240,8 +240,8 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'Step 1: On your PC open Bluetooth Settings → "Add a device" and pair with this phone.\n'
-                  'Step 2: Tap your PC in the list below.',
+                  'Step 1: Keep KeyStream open. On your PC open Bluetooth settings → "Add a device" and pair with this phone.\n'
+                  'Step 2: The PC usually connects by itself. If not, tap it below.',
                   style: TextStyle(fontSize: 13, color: Colors.grey),
                 ),
                 const Divider(height: 24),
@@ -272,10 +272,19 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
                     final address = d['address'] ?? '';
                     return Card(
                       child: ListTile(
-                        leading: const Icon(Icons.computer, color: Colors.blue),
+                        leading: Icon(
+                          d['type'] == 'computer' ? Icons.computer : Icons.devices_other,
+                          color: Colors.blue,
+                        ),
                         title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
                         subtitle: Text(address),
-                        trailing: const Icon(Icons.arrow_forward_ios, size: 14),
+                        trailing: TextButton(
+                          onPressed: () async {
+                            Navigator.pop(ctx);
+                            await _confirmRepair(name, address);
+                          },
+                          child: const Text('Re-pair'),
+                        ),
                         onTap: () async {
                           Navigator.pop(ctx);
                           setState(() => _status = 'Connecting...');
@@ -289,8 +298,9 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
 
                 const SizedBox(height: 16),
                 const Text(
-                  '⚠️  If your PC is not listed above, go to Android Bluetooth Settings, '
-                  'pair with the PC first, then come back here.',
+                  '⚠️  The PC only sees a keyboard if KeyStream is open while you pair. '
+                  'If it was paired without KeyStream, or refuses to connect, remove this '
+                  'phone in the PC’s Bluetooth settings and tap Re-pair.',
                   style: TextStyle(fontSize: 12, color: Colors.orange),
                 ),
                 const SizedBox(height: 16),
@@ -300,6 +310,28 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
         );
       },
     );
+  }
+
+  Future<void> _confirmRepair(String name, String address) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Re-pair with $name?'),
+        content: const Text(
+          '1. On the PC, open Bluetooth settings and remove this phone if it is listed.\n'
+          '2. Leave that window open and tap Re-pair.\n'
+          '3. Accept the pairing on both the phone and the PC.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Re-pair')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _status = 'Pairing...');
+    final result = await _service.repairDevice(address);
+    if (mounted && result.startsWith('Error')) setState(() => _status = result);
   }
 
   @override
@@ -316,7 +348,9 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
     final isPaired = _status == 'Paired & Ready' || _status == 'Typing...';
     final isDisconnected = _status == 'Disconnected';
     final isWaiting = _status.startsWith('Waiting') || _status.startsWith('Registering');
-    final isConnecting = _status.startsWith('Connecting') || _status.startsWith('Device bonded');
+    final isConnecting = _status.startsWith('Connecting') ||
+        _status.startsWith('Device bonded') ||
+        _status.startsWith('Pairing');
 
     return Scaffold(
       appBar: AppBar(
@@ -645,7 +679,11 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
     if (status == 'Paired & Ready') return Colors.green;
     if (status == 'Typing...') return Colors.orange;
     if (status == 'Disconnected') return Colors.red;
-    if (status.startsWith('Connecting') || status.startsWith('Device bonded')) return Colors.blue;
+    if (status.startsWith('Connecting') ||
+        status.startsWith('Device bonded') ||
+        status.startsWith('Pairing')) {
+      return Colors.blue;
+    }
     if (status.startsWith('Waiting') || status.startsWith('Registering')) return Colors.teal;
     return Colors.grey;
   }

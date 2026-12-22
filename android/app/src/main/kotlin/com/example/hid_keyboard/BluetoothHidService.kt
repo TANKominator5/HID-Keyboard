@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHidDevice
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings
@@ -16,7 +17,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -75,6 +75,19 @@ class BluetoothHidService(
 ) {
     companion object {
         private const val TAG = "BluetoothHidService"
+
+        private const val PREFS = "hid_keyboard"
+        private const val PREF_LAST_HOST = "last_host"
+        private const val RETRY_DELAY_MS = 2000L
+        // After pairing, the host still has to read our services and install its
+        // keyboard driver. It usually connects by itself; we only step in later.
+        private const val AFTER_BOND_DELAY_MS = 4000L
+
+        const val STATUS_BLUETOOTH_OFF = "Error: Bluetooth not enabled"
+        const val STATUS_WAITING = "Waiting for PC to connect…"
+        const val STATUS_PAIRING = "Pairing... accept on both the phone and the PC"
+        const val STATUS_REFUSED =
+            "Error: PC did not accept the keyboard. Open Connect to PC and re-pair it."
 
         // ── HID Report Descriptor ────────────────────────────────────────────
         // Standard boot-protocol keyboard descriptor.
@@ -231,13 +244,23 @@ class BluetoothHidService(
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     }
 
-    private var hidDevice: BluetoothHidDevice? = null
-    private var connectedDevice: BluetoothDevice? = null
+    // Connection state is only written on the main thread; the typing thread reads it.
+    @Volatile private var hidDevice: BluetoothHidDevice? = null
+    @Volatile private var connectedDevice: BluetoothDevice? = null
     private var isRegistered = false
+    private var proxyRequested = false
+    private var receiverRegistered = false
 
-    // Address that the user explicitly chose to connect to (optional – PC can
-    // also initiate from its side without this being set).
-    @Volatile private var pendingConnectAddress: String? = null
+    // Address that the user explicitly chose before the HID app was registered.
+    private var pendingConnectAddress: String? = null
+
+    // Outgoing connection attempt in progress (null when idle).
+    private var connectTarget: BluetoothDevice? = null
+    private var attemptsLeft = 0
+    private var quietConnect = false
+
+    // Host being forgotten and paired again, see [repairDevice].
+    private var repairAddress: String? = null
 
     // Flag to signal the typing loop to stop.
     @Volatile private var typingCancelled = false
@@ -248,25 +271,76 @@ class BluetoothHidService(
     // Handler used to post status callbacks back to the main thread.
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // ── BroadcastReceiver: watch for bond-state changes ───────────────────────
-    // When the PC completes pairing with the phone, Android fires
-    // ACTION_BOND_STATE_CHANGED with state=BOND_BONDED.  We auto-connect then.
-    private val bondReceiver = object : BroadcastReceiver() {
+    private val prefs by lazy { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+
+    // ── BroadcastReceiver: adapter on/off and bond-state changes ──────────────
+    private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
-            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
-            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                ?: return
-            val newState = intent.getIntExtra(
-                BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE
-            )
-            Log.d(TAG, "Bond state changed: ${device.address} → $newState")
-            if (newState == BluetoothDevice.BOND_BONDED) {
-                // A device just finished bonding – try to connect it as HID host
-                Log.d(TAG, "Device bonded, auto-connecting: ${device.address}")
-                postStatus("Device bonded – connecting...")
-                mainHandler.postDelayed({ doConnect(device) }, 800)
+            when (intent.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> onAdapterStateChanged(
+                    intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                )
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    @Suppress("DEPRECATION")
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                        ?: return
+                    onBondStateChanged(
+                        device,
+                        intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE),
+                        intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.BOND_NONE)
+                    )
+                }
             }
         }
+    }
+
+    private fun onAdapterStateChanged(state: Int) {
+        Log.d(TAG, "Adapter state changed: $state")
+        when (state) {
+            // Without this the app would stay unregistered when it was opened with
+            // Bluetooth off, and a PC paired in that state never sees a keyboard.
+            BluetoothAdapter.STATE_ON -> requestHidProxy()
+            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                releaseHidProxy()
+                postStatus(STATUS_BLUETOOTH_OFF)
+            }
+        }
+    }
+
+    private fun onBondStateChanged(device: BluetoothDevice, state: Int, previous: Int) {
+        Log.d(TAG, "Bond state changed: ${device.address} $previous → $state")
+        val repairing = repairAddress == device.address
+        when (state) {
+            BluetoothDevice.BOND_BONDED -> {
+                if (repairing) repairAddress = null
+                if (!canBeHost(device)) return
+                postStatus("Device bonded – connecting...")
+                startConnect(device, attempts = 3, initialDelayMs = AFTER_BOND_DELAY_MS)
+            }
+            BluetoothDevice.BOND_BONDING -> {
+                // Connecting to a PC that forgot this phone also lands here: Android
+                // starts a new pairing by itself and waits 30 s for both sides.
+                if (repairing || connectTarget?.address == device.address) postStatus(STATUS_PAIRING)
+            }
+            BluetoothDevice.BOND_NONE -> {
+                val connecting = connectTarget?.address == device.address
+                if (connecting) cancelConnect()
+                if (!repairing && !connecting) return
+                if (repairing && previous == BluetoothDevice.BOND_BONDED) {
+                    postStatus(STATUS_PAIRING)
+                    mainHandler.postDelayed({
+                        if (repairAddress == device.address && !device.createBond()) pairingFailed()
+                    }, 1000)
+                } else {
+                    pairingFailed()
+                }
+            }
+        }
+    }
+
+    private fun pairingFailed() {
+        repairAddress = null
+        postStatus("Error: Pairing failed. On the PC, add this phone in Bluetooth settings.")
     }
 
     // ── HID Callback ──────────────────────────────────────────────────────────
@@ -277,17 +351,16 @@ class BluetoothHidService(
             Log.d(TAG, "onAppStatusChanged: registered=$registered")
             isRegistered = registered
             if (registered) {
-                postStatus("Waiting for PC to connect…")
-                // Fire any deferred connect
-                pendingConnectAddress?.let { addr ->
-                    pendingConnectAddress = null
-                    val target = bluetoothAdapter?.bondedDevices
-                        ?.firstOrNull { it.address == addr }
-                    if (target != null) {
-                        mainHandler.postDelayed({ doConnect(target) }, 500)
-                    }
-                }
+                postStatus(STATUS_WAITING)
+                // Connect to the host the user picked, or quietly try the last one.
+                val chosen = pendingConnectAddress
+                pendingConnectAddress = null
+                val address = chosen ?: prefs.getString(PREF_LAST_HOST, null) ?: return
+                val target = findBonded(address) ?: return
+                startConnect(target, attempts = 2, initialDelayMs = 500, quiet = chosen == null)
             } else {
+                connectedDevice = null
+                cancelConnect()
                 postStatus("Not registered")
             }
         }
@@ -296,13 +369,18 @@ class BluetoothHidService(
             Log.d(TAG, "onConnectionStateChanged: state=$state device=${device.address}")
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    cancelConnect()
                     connectedDevice = device
+                    prefs.edit().putString(PREF_LAST_HOST, device.address).apply()
                     postStatus("Paired & Ready")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (connectedDevice?.address == device.address) connectedDevice = null
-                    // Don't panic – just report the disconnect so UI can reconnect
-                    postStatus("Disconnected")
+                    if (connectTarget?.address == device.address) {
+                        onConnectAttemptFailed()
+                    } else {
+                        postStatus("Disconnected")
+                    }
                 }
                 BluetoothProfile.STATE_CONNECTING -> postStatus("Connecting...")
                 BluetoothProfile.STATE_DISCONNECTING -> postStatus("Disconnecting...")
@@ -324,76 +402,131 @@ class BluetoothHidService(
     // ── Public API ────────────────────────────────────────────────────────────
 
     /**
-     * Starts the foreground service to keep the process alive,
-     * then registers the HID app.
+     * Starts the foreground service to keep the process alive, then registers the
+     * HID app. If Bluetooth is off, registration happens as soon as it is turned on.
      */
     fun register() {
         val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) {
-            postStatus("Error: Bluetooth not enabled")
+        if (adapter == null) {
+            postStatus("Error: Bluetooth not available")
             return
         }
 
-        // Start foreground service to survive backgrounding
-        val serviceIntent = Intent(context, HidForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(serviceIntent)
-        } else {
-            context.startService(serviceIntent)
+        if (!receiverRegistered) {
+            context.registerReceiver(bluetoothReceiver, IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            })
+            receiverRegistered = true
         }
 
-        // Subscribe to bond-state events
+        // Must start while the app is visible, so do it even if Bluetooth is still off.
         try {
-            context.registerReceiver(
-                bondReceiver,
-                IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            context.startForegroundService(Intent(context, HidForegroundService::class.java))
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Could not start foreground service", e)
+        }
+
+        if (adapter.isEnabled) requestHidProxy() else postStatus(STATUS_BLUETOOTH_OFF)
+    }
+
+    private val proxyListener = object : BluetoothProfile.ServiceListener {
+        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+            Log.d(TAG, "HID profile proxy connected")
+            val hid = proxy as BluetoothHidDevice
+            hidDevice = hid
+
+            val sdp = BluetoothHidDeviceAppSdpSettings(
+                "HID Keyboard", "Flutter HID Keyboard", "Android",
+                BluetoothHidDevice.SUBCLASS1_KEYBOARD,
+                HID_REPORT_DESCRIPTOR
             )
-        } catch (_: Exception) {}
-
-        adapter.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
-            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                Log.d(TAG, "HID profile proxy connected")
-                hidDevice = proxy as BluetoothHidDevice
-
-                val sdp = BluetoothHidDeviceAppSdpSettings(
-                    "HID Keyboard", "Flutter HID Keyboard", "Android",
-                    BluetoothHidDevice.SUBCLASS1_KEYBOARD,
-                    HID_REPORT_DESCRIPTOR
-                )
-                val qos = BluetoothHidDeviceAppQosSettings(
-                    BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
-                    800, 9, 0, 10000, Integer.MAX_VALUE
-                )
-                hidDevice?.registerApp(sdp, null, qos, Executors.newCachedThreadPool(), hidCallback)
-                    ?: postStatus("Error: Could not register HID app")
+            val qos = BluetoothHidDeviceAppQosSettings(
+                BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
+                800, 9, 0, 10000, Integer.MAX_VALUE
+            )
+            // Callbacks must arrive in order, so use the main thread and not a thread pool.
+            if (!hid.registerApp(sdp, null, qos, context.mainExecutor, hidCallback)) {
+                postStatus("Error: Could not register keyboard. Close other Bluetooth keyboard apps.")
             }
+        }
 
-            override fun onServiceDisconnected(profile: Int) {
-                Log.d(TAG, "HID profile proxy disconnected")
-                hidDevice = null
-                isRegistered = false
-                postStatus("Disconnected")
-            }
-        }, BluetoothProfile.HID_DEVICE)
+        override fun onServiceDisconnected(profile: Int) {
+            Log.d(TAG, "HID profile proxy disconnected")
+            hidDevice = null
+            isRegistered = false
+            connectedDevice = null
+            cancelConnect()
+            postStatus("Disconnected")
+        }
+    }
+
+    private fun requestHidProxy() {
+        if (proxyRequested) return
+        proxyRequested = bluetoothAdapter
+            ?.getProfileProxy(context, proxyListener, BluetoothProfile.HID_DEVICE) == true
+        if (!proxyRequested) postStatus("Error: This phone does not support Bluetooth keyboard mode")
+    }
+
+    private fun releaseHidProxy() {
+        cancelConnect()
+        hidDevice?.let { bluetoothAdapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
+        hidDevice = null
+        connectedDevice = null
+        isRegistered = false
+        proxyRequested = false
     }
 
     fun unregister() {
-        try { context.unregisterReceiver(bondReceiver) } catch (_: Exception) {}
-        try { context.stopService(Intent(context, HidForegroundService::class.java)) } catch (_: Exception) {}
+        typingCancelled = true
+        if (receiverRegistered) {
+            context.unregisterReceiver(bluetoothReceiver)
+            receiverRegistered = false
+        }
         hidDevice?.unregisterApp()
+        releaseHidProxy()
+        context.stopService(Intent(context, HidForegroundService::class.java))
     }
 
     /**
      * Returns a list of already-bonded (paired) Bluetooth devices as
-     * List<Map<String,String>> with keys "name" and "address".
-     * The Flutter UI presents these so the user can tap one to connect.
+     * List<Map<String,String>> with keys "name", "address" and "type" ("computer"
+     * or "other"), computers first. Audio devices and other accessories that can
+     * never use a keyboard are left out.
      */
     fun getPairedDevices(): List<Map<String, String>> {
         val adapter = bluetoothAdapter ?: return emptyList()
-        return adapter.bondedDevices.orEmpty().map { d ->
-            mapOf("name" to (d.name ?: "Unknown"), "address" to d.address)
-        }
+        return adapter.bondedDevices.orEmpty()
+            .filter(::canBeHost)
+            .sortedByDescending(::isComputer)
+            .map { d ->
+                mapOf(
+                    "name" to (d.name ?: "Unknown"),
+                    "address" to d.address,
+                    "type" to if (isComputer(d)) "computer" else "other"
+                )
+            }
     }
+
+    fun hasPairedComputer(): Boolean =
+        bluetoothAdapter?.bondedDevices.orEmpty().any(::isComputer)
+
+    private fun isComputer(device: BluetoothDevice) =
+        device.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
+
+    /** False for device types that are known not to accept a keyboard (earbuds, mice, ...). */
+    private fun canBeHost(device: BluetoothDevice) = when (device.bluetoothClass?.majorDeviceClass) {
+        BluetoothClass.Device.Major.AUDIO_VIDEO,
+        BluetoothClass.Device.Major.PERIPHERAL,
+        BluetoothClass.Device.Major.WEARABLE,
+        BluetoothClass.Device.Major.HEALTH,
+        BluetoothClass.Device.Major.IMAGING,
+        BluetoothClass.Device.Major.TOY -> false
+        else -> true
+    }
+
+    private fun findBonded(address: String): BluetoothDevice? =
+        bluetoothAdapter?.bondedDevices?.firstOrNull { it.address == address }
 
     /**
      * Tells the HID device to connect to the already-bonded device with
@@ -404,7 +537,10 @@ class BluetoothHidService(
         val adapter = bluetoothAdapter ?: run {
             postStatus("Error: Bluetooth not available"); return
         }
-        val target = adapter.bondedDevices?.firstOrNull { it.address == address }
+        if (!adapter.isEnabled) {
+            postStatus(STATUS_BLUETOOTH_OFF); return
+        }
+        val target = findBonded(address)
         if (target == null) {
             postStatus("Error: Device not bonded – pair via Android Settings first")
             return
@@ -415,18 +551,89 @@ class BluetoothHidService(
             register()
             return
         }
-        doConnect(target)
+        if (connectedDevice?.address == address) {
+            postStatus("Paired & Ready")
+            return
+        }
+        // The phone can only be plugged into one host at a time.
+        val previous = connectedDevice
+        if (previous != null) hidDevice?.disconnect(previous)
+        startConnect(target, attempts = 2, initialDelayMs = if (previous != null) 1500 else 0)
     }
 
-    /** Calls BluetoothHidDevice.connect() on the given device. */
-    private fun doConnect(device: BluetoothDevice) {
-        val hid = hidDevice ?: run {
-            postStatus("Error: HID profile not ready"); return
+    /**
+     * Forgets the pairing with [address] and pairs again while the keyboard is
+     * registered. Needed when only one side still remembers the pairing, or when
+     * the PC was paired while KeyStream was closed and so never saw a keyboard.
+     */
+    fun repairDevice(address: String) {
+        val target = findBonded(address)
+        if (target == null) {
+            postStatus("Error: Device not bonded – pair via Android Settings first")
+            return
         }
+        if (!isRegistered) {
+            postStatus("Error: Keyboard not ready yet. Try again in a moment.")
+            return
+        }
+        cancelConnect()
+        repairAddress = address
+        postStatus("Pairing... removing the old pairing")
+        // There is no public API to forget a device.
+        val removed = try {
+            target.javaClass.getMethod("removeBond").invoke(target) == true
+        } catch (e: ReflectiveOperationException) {
+            Log.w(TAG, "removeBond failed", e)
+            false
+        }
+        if (!removed) {
+            repairAddress = null
+            postStatus("Error: Unpair the PC in Android Bluetooth settings, then pair again")
+        }
+    }
+
+    // ── Outgoing connection with retries (main thread only) ───────────────────
+
+    private val connectRunnable = Runnable {
+        val target = connectTarget ?: return@Runnable
+        val hid = hidDevice
+        if (hid == null || !isRegistered) {
+            cancelConnect()
+            postStatus("Error: HID profile not ready")
+            return@Runnable
+        }
+        attemptsLeft--
         postStatus("Connecting...")
-        Log.d(TAG, "hid.connect(${device.address})")
-        hid.connect(device)
-        // Result comes back via onConnectionStateChanged
+        Log.d(TAG, "hid.connect(${target.address}), attempts left after this: $attemptsLeft")
+        // The result comes back via onConnectionStateChanged.
+        if (!hid.connect(target)) onConnectAttemptFailed()
+    }
+
+    /** With [quiet], running out of attempts is not reported as an error. */
+    private fun startConnect(
+        device: BluetoothDevice, attempts: Int, initialDelayMs: Long = 0, quiet: Boolean = false
+    ) {
+        cancelConnect()
+        connectTarget = device
+        attemptsLeft = attempts
+        quietConnect = quiet
+        mainHandler.postDelayed(connectRunnable, initialDelayMs)
+    }
+
+    private fun cancelConnect() {
+        mainHandler.removeCallbacks(connectRunnable)
+        connectTarget = null
+    }
+
+    private fun onConnectAttemptFailed() {
+        Log.d(TAG, "Connection attempt failed, attempts left: $attemptsLeft")
+        mainHandler.removeCallbacks(connectRunnable)
+        if (attemptsLeft > 0) {
+            mainHandler.postDelayed(connectRunnable, RETRY_DELAY_MS)
+        } else {
+            connectTarget = null
+            postStatus(if (quietConnect) STATUS_WAITING else STATUS_REFUSED)
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -510,9 +717,9 @@ class BluetoothHidService(
      */
     fun currentStatus(): String {
         val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) return "Error: Bluetooth not enabled"
-        if (hidDevice == null) return "Initialising..."
-        return if (connectedDevice != null) "Paired & Ready" else "Waiting for PC to connect…"
+        if (adapter == null || !adapter.isEnabled) return STATUS_BLUETOOTH_OFF
+        if (!isRegistered) return "Initialising..."
+        return if (connectedDevice != null) "Paired & Ready" else STATUS_WAITING
     }
 
     private fun postStatus(s: String) = mainHandler.post { statusCallback(s) }

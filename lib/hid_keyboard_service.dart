@@ -35,7 +35,7 @@ class HidKeyboardService {
   }
 
   /// Returns the list of already-bonded (paired) Bluetooth devices.
-  /// Each entry has keys "name" and "address".
+  /// Each entry has keys "name", "address" and "type" ("computer" or "other").
   Future<List<Map<String, String>>> getPairedDevices() async {
     try {
       final raw = await _channel.invokeMethod<List>('getPairedDevices');
@@ -57,6 +57,22 @@ class HidKeyboardService {
         {'address': address},
       );
       return result ?? 'Connecting...';
+    } on PlatformException catch (e) {
+      return 'Error: ${e.message}';
+    } on MissingPluginException catch (_) {
+      return 'Error: App needs full rebuild';
+    }
+  }
+
+  /// Forgets the pairing with [address] and pairs again while the keyboard is
+  /// registered. The user has to accept the pairing on both devices.
+  Future<String> repairDevice(String address) async {
+    try {
+      final result = await _channel.invokeMethod<String>(
+        'repairDevice',
+        {'address': address},
+      );
+      return result ?? 'Pairing...';
     } on PlatformException catch (e) {
       return 'Error: ${e.message}';
     } on MissingPluginException catch (_) {

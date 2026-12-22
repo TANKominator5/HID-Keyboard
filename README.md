@@ -2,6 +2,20 @@
 
 Type text from an Android device into a paired computer using Bluetooth HID.
 
+## Connecting to a PC
+
+1. Open KeyStream and turn Bluetooth on if asked. **Keep the app open while pairing**:
+   Windows only creates a keyboard for a phone that offers one at that moment.
+2. On the PC, open Bluetooth settings, add this phone, and accept on both devices.
+   The app connects a few seconds later and shows **Paired & Ready**.
+
+After that, KeyStream reconnects to the last PC when it is opened or when the phone's
+Bluetooth comes back on. If the PC's Bluetooth was restarted, tap **Reconnect to PC**.
+
+If the PC does not accept the keyboard, the pairing is out of date: one side forgot it,
+or it was made while KeyStream was closed. Remove the phone in the PC's Bluetooth
+settings, then use **Connect to PC → Re-pair**, or unpair on both sides and start again.
+
 ## Typing modes
 
 - **Text mode** retains optional letter jitter and word pauses. Jitter applies

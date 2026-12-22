@@ -2,6 +2,7 @@ package com.example.hid_keyboard
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -27,6 +28,7 @@ class MainActivity : FlutterActivity() {
         private const val TAG = "MainActivity"
         private const val REQUEST_BLUETOOTH_PERMISSIONS = 1001
         private const val REQUEST_DISCOVERABLE = 1002
+        private const val REQUEST_ENABLE = 1003
     }
 
     private lateinit var hidService: BluetoothHidService
@@ -62,9 +64,7 @@ class MainActivity : FlutterActivity() {
                     // Requests permissions if needed, then registers the HID app.
                     "initialize" -> {
                         if (hasBluetoothPermissions()) {
-                            hidService.register()
-                            // Also make phone discoverable so the PC can see it
-                            makeDiscoverable()
+                            startHid()
                             result.success(hidService.currentStatus())
                         } else {
                             requestBluetoothPermissions()
@@ -83,6 +83,13 @@ class MainActivity : FlutterActivity() {
                         val address = call.argument<String>("address") ?: ""
                         hidService.connectToDevice(address)
                         result.success("Connecting...")
+                    }
+
+                    // ── repairDevice ───────────────────────────────────────
+                    "repairDevice" -> {
+                        val address = call.argument<String>("address") ?: ""
+                        hidService.repairDevice(address)
+                        result.success("Pairing...")
                     }
 
                     // ── makeDiscoverable ───────────────────────────────────
@@ -137,6 +144,20 @@ class MainActivity : FlutterActivity() {
         hidService.unregister()
     }
 
+    /**
+     * Registers the keyboard, then asks only for what is missing: turning Bluetooth
+     * on, or making the phone visible when no computer has been paired yet.
+     */
+    private fun startHid() {
+        hidService.register()
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return
+        if (!adapter.isEnabled) {
+            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQUEST_ENABLE)
+        } else if (!hidService.hasPairedComputer()) {
+            makeDiscoverable()
+        }
+    }
+
     /** Sends the system intent that makes this device visible to other BT devices for 120 s. */
     private fun makeDiscoverable() {
         val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
@@ -182,11 +203,7 @@ class MainActivity : FlutterActivity() {
 
             if (allGranted) {
                 Log.d(TAG, "Bluetooth permissions granted – registering HID app")
-                hidService.register()
-                makeDiscoverable()
-                mainHandler.post {
-                    methodChannel?.invokeMethod("onStatusChanged", "Not paired")
-                }
+                startHid()
             } else {
                 Log.w(TAG, "Bluetooth permissions denied")
                 mainHandler.post {
