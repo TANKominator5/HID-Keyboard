@@ -75,36 +75,3 @@ For reliable code output:
 Editor-specific profiles are not implemented. Code mode removes auto-indent after
 Enter only; other editor-generated text (closing brackets, formatting) depends on
 the above setup.
-
-## Verification
-
-Use JDK 17 with the current Gradle/Kotlin tooling. Flutter can select the JDK
-bundled with Android Studio instead of `JAVA_HOME`; newer Studio installations
-may bundle incompatible JDK 25. Check the selected Java path with
-`flutter doctor -v`. If needed, run `flutter config --jdk-dir="<JDK 17 path>"`
-and restart your IDE's run session. This setting applies to all Flutter projects
-for your user, not just this repository.
-
-Run Flutter bridge/UI tests with `flutter test`, and native timing/typing tests
-from `android` with `./gradlew :app:testDebugUnitTest` (`gradlew.bat` on Windows).
-
-For a real Bluetooth check, type nested code with blank lines, dedents, tabs,
-mixed whitespace, and CRLF input into both Notepad and a configured code editor.
-Compare the output to the source (allowing normalized line endings). Repeat with
-fast indentation on/off, and check Stop during indentation and word pauses. With
-tab conversion enabled, compare visual columns using matching tab widths instead
-of exact whitespace bytes. Host timing and formatting behavior require real-device
-verification.
-
-## Getting Started
-
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
