@@ -75,12 +75,34 @@ class HidKeyboardService {
     }
   }
 
-  /// Starts typing [text] character by character via HID reports.
-  Future<String> startTyping(String text, {int delayMs = 25, bool letterJitter = false, bool wordPause = false}) async {
+  /// Preserves source whitespace unless tab conversion is explicitly enabled.
+  /// Code mode suppresses letter jitter but allows optional word pauses.
+  /// Auto-indent and other editor-generated text must be disabled on the host.
+  Future<String> startTyping(
+    String text, {
+    int delayMs = 25,
+    bool letterJitter = false,
+    bool wordPause = false,
+    bool codeMode = false,
+    bool fastIndentation = true,
+    int wordPauseChance = 25,
+    bool useTabsForIndentation = false,
+    int tabWidth = 4,
+  }) async {
     try {
       final result = await _channel.invokeMethod<String>(
         'startTyping',
-        {'text': text, 'delayMs': delayMs, 'letterJitter': letterJitter, 'wordPause': wordPause},
+        {
+          'text': text,
+          'delayMs': delayMs,
+          'letterJitter': !codeMode && letterJitter,
+          'wordPause': wordPause,
+          'codeMode': codeMode,
+          'fastIndentation': fastIndentation,
+          'wordPauseChance': wordPauseChance.clamp(0, 100),
+          'useTabsForIndentation': codeMode && useTabsForIndentation,
+          'tabWidth': tabWidth.clamp(1, 16),
+        },
       );
       return result ?? 'Typing...';
     } on PlatformException catch (e) {

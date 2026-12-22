@@ -156,10 +156,6 @@ class BluetoothHidService(
         // HID report ID. We use 0 (no report ID prefix) which matches boot protocol.
         const val REPORT_ID: Byte = 0x00
 
-        // HID scan code for the Home key.
-        // Used after Enter to cancel auto-indent in IDEs/editors.
-        const val SCANCODE_HOME: Byte = 0x4A
-
         // ── Keymap: Char → Pair(scanCode, modifier) ──────────────────────────
         // modifier 0x00 = no modifier
         // modifier 0x02 = Left Shift
@@ -219,6 +215,14 @@ class BluetoothHidService(
             put('>',  Pair(0x37.toByte(), 0x02.toByte())) // Shift+.
             put('?',  Pair(0x38.toByte(), 0x02.toByte())) // Shift+/
         }
+
+        // Code-mode editing keys (Windows/Linux shortcuts): Pair(scanCode, modifier).
+        val CONTROL_KEY_MAP: Map<ControlKey, Pair<Byte, Byte>> = mapOf(
+            ControlKey.ESCAPE to Pair(0x29.toByte(), 0x00.toByte()),               // Esc
+            ControlKey.SELECT_TO_LINE_START to Pair(0x4A.toByte(), 0x02.toByte()), // Shift+Home
+            ControlKey.SPACE to Pair(0x2C.toByte(), 0x00.toByte()),                // Space
+            ControlKey.BACKSPACE to Pair(0x2A.toByte(), 0x00.toByte())             // Backspace
+        )
     }
 
     // ── State ─────────────────────────────────────────────────────────────────
@@ -436,74 +440,43 @@ class BluetoothHidService(
 
     /**
      * Types [text] character by character over Bluetooth HID.
-     * Each character produces one key-down report followed (25 ms later) by a key-up report.
+     * Preserves source whitespace. In Code mode, editor auto-indent after Enter
+     * is replaced with the source indentation (see [TypingEngine]).
+     * Each character produces a key-down report followed by a key-up report.
      * Runs on a background thread so the UI stays responsive.
      */
-    fun startTyping(text: String, delayMs: Long = 25, letterJitter: Boolean = false, wordPause: Boolean = false) {
+    fun startTyping(text: String, options: TypingOptions = TypingOptions()) {
         val device = connectedDevice ?: run { postStatus("Error: No device connected"); return }
         val hid = hidDevice ?: run { postStatus("Error: HID not ready"); return }
 
         typingCancelled = false
         postStatus("Typing...")
 
-        val rng = java.util.Random()
-
         typingExecutor.submit {
+            fun sendKey(scanCode: Byte, modifier: Byte) {
+                val report = byteArrayOf(modifier, 0x00, scanCode, 0x00, 0x00, 0x00, 0x00, 0x00)
+                check(hid.sendReport(device, REPORT_ID.toInt(), report)) { "Could not send key" }
+            }
             try {
-                // Track whether we just sent an Enter key so we can press Home
-                // to cancel any auto-indent the receiving editor may apply.
-                var justSentEnter = false
-
-                for (ch in text) {
-                    if (typingCancelled) break
-
-                    // ── Auto-indent fix ──────────────────────────────────
-                    // After Enter, IDEs typically auto-indent the new line.
-                    // We press Home to move cursor to column 0, then let
-                    // the loop type whatever leading whitespace the source
-                    // text actually contains.
-                    if (justSentEnter) {
-                        justSentEnter = false
-                        // Send Home key to cancel editor auto-indent
-                        val homeDown = byteArrayOf(0x00, 0x00, SCANCODE_HOME, 0x00, 0x00, 0x00, 0x00, 0x00)
-                        hid.sendReport(device, REPORT_ID.toInt(), homeDown)
-                        Thread.sleep(delayMs)
-                        hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8)) // key up
-                        Thread.sleep(delayMs)
-                    }
-
-                    val pair = KEY_MAP[ch]
-                    if (pair == null) { Thread.sleep(delayMs); continue }
-                    val (scanCode, modifier) = pair
-
-                    // Key DOWN – always use base delay so key-repeat doesn't fire
-                    val keyDown = byteArrayOf(modifier, 0x00, scanCode, 0x00, 0x00, 0x00, 0x00, 0x00)
-                    hid.sendReport(device, REPORT_ID.toInt(), keyDown)
-                    Thread.sleep(delayMs)
-
-                    // Key UP
-                    hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8))
-
-                    // Remember if this was an Enter so we can press Home next iteration
-                    if (ch == '\n') {
-                        justSentEnter = true
-                    }
-
-                    // Pause AFTER key-up: base delay + optional jitter + optional word pause
-                    var pause = delayMs
-
-                    // Add random letter jitter: +5–50 ms on top of base
-                    if (letterJitter) {
-                        pause += 5 + rng.nextInt(46)  // 5..50 inclusive
-                    }
-
-                    // Add random word pause for whitespace: +5–400 ms on top of base
-                    if (wordPause && (ch == ' ' || ch == '\n' || ch == '\t')) {
-                        pause += 5 + rng.nextInt(396)  // 5..400 inclusive
-                    }
-
-                    Thread.sleep(pause)
-                }
+                TypingEngine(
+                    keyDown = { ch ->
+                        val pair = KEY_MAP[ch]
+                        if (pair == null) {
+                            false
+                        } else {
+                            sendKey(pair.first, pair.second)
+                            true
+                        }
+                    },
+                    controlKeyDown = { key ->
+                        val (scanCode, modifier) = CONTROL_KEY_MAP.getValue(key)
+                        sendKey(scanCode, modifier)
+                    },
+                    keyUp = {
+                        check(hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8))) { "Could not release key" }
+                    },
+                    isCancelled = { typingCancelled || connectedDevice != device }
+                ).type(text, options)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             } catch (e: Exception) {

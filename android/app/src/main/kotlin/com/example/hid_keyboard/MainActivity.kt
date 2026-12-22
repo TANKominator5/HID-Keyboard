@@ -97,7 +97,21 @@ class MainActivity : FlutterActivity() {
                         val delayMs = call.argument<Int>("delayMs") ?: 25
                         val letterJitter = call.argument<Boolean>("letterJitter") ?: false
                         val wordPause = call.argument<Boolean>("wordPause") ?: false
-                        hidService.startTyping(text, delayMs.toLong(), letterJitter, wordPause)
+                        val codeMode = call.argument<Boolean>("codeMode") ?: false
+                        val fastIndentation = call.argument<Boolean>("fastIndentation") ?: true
+                        val wordPauseChance = call.argument<Int>("wordPauseChance") ?: 25
+                        val useTabsForIndentation = call.argument<Boolean>("useTabsForIndentation") ?: false
+                        val tabWidth = call.argument<Int>("tabWidth") ?: 4
+                        hidService.startTyping(text, TypingOptions(
+                            delayMs = delayMs.toLong(),
+                            letterJitter = letterJitter,
+                            wordPause = wordPause,
+                            codeMode = codeMode,
+                            fastIndentation = fastIndentation,
+                            wordPauseChance = wordPauseChance,
+                            useTabsForIndentation = useTabsForIndentation,
+                            tabWidth = tabWidth
+                        ))
                         result.success("Typing...")
                     }
 

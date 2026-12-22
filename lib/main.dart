@@ -148,9 +148,14 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
 
   String _status = 'Initialising...';
   bool _isTyping = false;
-  double _delayMs = 25; // ms between each keystroke (5 = fastest, 100 = slowest)
+  double _delayMs = 25; // ms per key phase (5 = fastest, 200 = slowest)
   bool _letterJitter = false;  // adds random 5–50 ms extra delay per letter
-  bool _wordPause = false;     // adds random 5–400 ms extra delay between words
+  bool _wordPause = false;     // optional pauses at a subset of word boundaries
+  bool _codeMode = false;
+  bool _fastIndentation = true;
+  int _wordPauseChance = 25;
+  bool _useTabsForIndentation = false;
+  int _tabWidth = 4;
 
   @override
   void initState() {
@@ -191,6 +196,11 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
       delayMs: _delayMs.round(),
       letterJitter: _letterJitter,
       wordPause: _wordPause,
+      codeMode: _codeMode,
+      fastIndentation: _fastIndentation,
+      wordPauseChance: _wordPauseChance,
+      useTabsForIndentation: _useTabsForIndentation,
+      tabWidth: _tabWidth,
     );
     if (mounted) setState(() => _status = result);
   }
@@ -358,16 +368,23 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
           children: [
             // ── Large text input ──────────────────────────────────────────
             Expanded(
+              flex: 2,
               child: TextField(
                 controller: _textController,
+                keyboardType: TextInputType.multiline,
+                autocorrect: !_codeMode,
+                enableSuggestions: !_codeMode,
+                smartDashesType: _codeMode ? SmartDashesType.disabled : SmartDashesType.enabled,
+                smartQuotesType: _codeMode ? SmartQuotesType.disabled : SmartQuotesType.enabled,
+                style: _codeMode ? const TextStyle(fontFamily: 'monospace') : null,
                 maxLines: null,
                 expands: true,
                 maxLength: 10000,
                 textAlignVertical: TextAlignVertical.top,
-                decoration: const InputDecoration(
-                  labelText: 'Paste text here',
+                decoration: InputDecoration(
+                  labelText: _codeMode ? 'Paste code here' : 'Paste text here',
                   alignLabelWithHint: true,
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
                 ),
                 onChanged: (_) => setState(() {}),
               ),
@@ -405,54 +422,13 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
 
             const SizedBox(height: 12),
 
-            // ── Typing Speed Slider ───────────────────────────────────────
-            Row(
-              children: [
-                const Icon(Icons.speed, size: 20, color: Colors.grey),
-                const SizedBox(width: 8),
-                const Text('Speed', style: TextStyle(fontSize: 13)),
-                Expanded(
-                  child: Slider(
-                    value: _delayMs,
-                    min: 5,
-                    max: 200,
-                    divisions: 39,
-                    label: '${_delayMs.round()} ms',
-                    onChanged: _isTyping
-                        ? null
-                        : (v) => setState(() => _delayMs = v),
-                  ),
-                ),
-                SizedBox(
-                  width: 55,
-                  child: Text(
-                    '${_delayMs.round()} ms',
-                    style: const TextStyle(fontSize: 12, color: Colors.grey),
-                  ),
-                ),
-              ],
-            ),
-
-            // ── Random letter jitter toggle ───────────────────────────────
-            SwitchListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              title: const Text('Letter jitter', style: TextStyle(fontSize: 13)),
-              subtitle: const Text('+5–50 ms random delay per letter', style: TextStyle(fontSize: 11, color: Colors.grey)),
-              value: _letterJitter,
-              onChanged: _isTyping ? null : (v) => setState(() => _letterJitter = v),
-            ),
-
-            // ── Random word pause toggle ──────────────────────────────────
-            SwitchListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              title: const Text('Word pause', style: TextStyle(fontSize: 13)),
-              subtitle: const Text('+5–400 ms random delay between words', style: TextStyle(fontSize: 11, color: Colors.grey)),
-              value: _wordPause,
-              onChanged: _isTyping ? null : (v) => setState(() => _wordPause = v),
+            // Settings scroll independently on small screens and with the keyboard open.
+            Flexible(
+              flex: 3,
+              child: SingleChildScrollView(
+                key: const ValueKey('typing-settings'),
+                child: _buildTypingSettings(),
+              ),
             ),
 
             // ── CONNECT TO PC button ──────────────────────────────────────
@@ -526,6 +502,141 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildTypingSettings() {
+    const detailStyle = TextStyle(fontSize: 11, color: Colors.grey);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          visualDensity: VisualDensity.compact,
+          title: const Text('Code mode', style: TextStyle(fontSize: 13)),
+          subtitle: const Text('For IDEs: fixes auto-indent; optional word pauses', style: detailStyle),
+          value: _codeMode,
+          onChanged: _isTyping ? null : (v) => setState(() => _codeMode = v),
+        ),
+        if (_codeMode) ...[
+          const Text(
+            'After each Enter, the IDE’s auto-indent is replaced with your source '
+            'indentation, and Esc closes autocomplete first. Still disable '
+            'auto-closing brackets/quotes and format-on-type. Start at the beginning '
+            'of an empty line. Match the editor’s tab settings to your source. '
+            'Not for Vim or Jupyter (Esc changes mode) — use normal mode there.',
+            style: TextStyle(fontSize: 12),
+          ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            visualDensity: VisualDensity.compact,
+            title: const Text('Fast indentation', style: TextStyle(fontSize: 13)),
+            subtitle: const Text(
+              'Leading spaces/tabs use up to 10 ms per key phase. '
+              'Turn off if the target drops keystrokes.',
+              style: detailStyle,
+            ),
+            value: _fastIndentation,
+            onChanged: _isTyping ? null : (v) => setState(() => _fastIndentation = v),
+          ),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            visualDensity: VisualDensity.compact,
+            title: const Text('Use tabs for indentation', style: TextStyle(fontSize: 13)),
+            subtitle: const Text(
+              'Fewer keystrokes; leftover columns stay spaces. Changes whitespace: '
+              'use only where tabs are allowed and the target tab width matches.',
+              style: detailStyle,
+            ),
+            value: _useTabsForIndentation,
+            onChanged: _isTyping ? null : (v) => setState(() => _useTabsForIndentation = v),
+          ),
+          if (_useTabsForIndentation)
+            Row(
+              children: [
+                const Expanded(child: Text('Target tab width', style: TextStyle(fontSize: 13))),
+                DropdownButton<int>(
+                  key: const ValueKey('tab-width'),
+                  value: _tabWidth,
+                  items: const [2, 4, 8].map((width) => DropdownMenuItem(
+                    value: width,
+                    child: Text('$width columns'),
+                  )).toList(),
+                  onChanged: _isTyping ? null : (v) {
+                    if (v != null) setState(() => _tabWidth = v);
+                  },
+                ),
+              ],
+            ),
+        ],
+        Row(
+          children: [
+            const Icon(Icons.speed, size: 20, color: Colors.grey),
+            const SizedBox(width: 8),
+            const Text('Speed', style: TextStyle(fontSize: 13)),
+            Expanded(
+              child: Slider(
+                value: _delayMs,
+                min: 5,
+                max: 200,
+                divisions: 39,
+                label: '${_delayMs.round()} ms',
+                onChanged: _isTyping ? null : (v) => setState(() => _delayMs = v),
+              ),
+            ),
+            SizedBox(
+              width: 55,
+              child: Text('${_delayMs.round()} ms', style: detailStyle),
+            ),
+          ],
+        ),
+        if (!_codeMode)
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            visualDensity: VisualDensity.compact,
+            title: const Text('Letter jitter', style: TextStyle(fontSize: 13)),
+            subtitle: const Text('+5–50 ms per letter; never whitespace', style: detailStyle),
+            value: _letterJitter,
+            onChanged: _isTyping ? null : (v) => setState(() => _letterJitter = v),
+          ),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          visualDensity: VisualDensity.compact,
+          title: const Text('Word pause', style: TextStyle(fontSize: 13)),
+          subtitle: const Text(
+            '+5–400 ms between words; never indentation or newlines',
+            style: detailStyle,
+          ),
+          value: _wordPause,
+          onChanged: _isTyping ? null : (v) => setState(() => _wordPause = v),
+        ),
+        if (_wordPause)
+          Row(
+            children: [
+              const Expanded(child: Text('Pause frequency', style: TextStyle(fontSize: 13))),
+              Expanded(
+                flex: 2,
+                child: DropdownButton<int>(
+                  key: const ValueKey('word-pause-frequency'),
+                  isExpanded: true,
+                  value: _wordPauseChance,
+                  items: const [10, 25, 50, 100].map((chance) => DropdownMenuItem(
+                    value: chance,
+                    child: Text('$chance% of word boundaries', overflow: TextOverflow.ellipsis),
+                  )).toList(),
+                  onChanged: _isTyping ? null : (v) {
+                    if (v != null) setState(() => _wordPauseChance = v);
+                  },
+                ),
+              ),
+            ],
+          ),
+      ],
     );
   }
 
