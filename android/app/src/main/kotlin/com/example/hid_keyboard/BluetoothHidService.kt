@@ -20,6 +20,7 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.Executors
 
@@ -79,6 +80,14 @@ class BluetoothHidService(
         private const val PREFS = "hid_keyboard"
         private const val PREF_LAST_HOST = "last_host"
         private const val RETRY_DELAY_MS = 2000L
+
+        // An idle link sleeps and can take a few hundred ms to wake up. Android queues
+        // only 20 reports meanwhile and silently drops the rest (sendReport still
+        // returns true), so wake the link first and pace the first real reports.
+        private const val WAKE_REPORTS = 10
+        private const val WAKE_INTERVAL_MS = 50L
+        private const val PACED_REPORTS = 40
+        private const val PACED_INTERVAL_MS = 15L
         // After pairing, the host still has to read our services and install its
         // keyboard driver. It usually connects by itself; we only step in later.
         private const val AFTER_BOND_DELAY_MS = 4000L
@@ -660,11 +669,28 @@ class BluetoothHidService(
         postStatus("Typing...")
 
         typingExecutor.submit {
-            fun sendKey(scanCode: Byte, modifier: Byte) {
-                val report = byteArrayOf(modifier, 0x00, scanCode, 0x00, 0x00, 0x00, 0x00, 0x00)
-                check(hid.sendReport(device, REPORT_ID.toInt(), report)) { "Could not send key" }
+            var pacedLeft = PACED_REPORTS
+            var lastSentAt = 0L
+            fun send(report: ByteArray, error: String) {
+                if (pacedLeft > 0) {
+                    pacedLeft--
+                    val wait = lastSentAt + PACED_INTERVAL_MS - SystemClock.elapsedRealtime()
+                    if (wait > 0) Thread.sleep(wait)
+                }
+                check(hid.sendReport(device, REPORT_ID.toInt(), report)) { error }
+                lastSentAt = SystemClock.elapsedRealtime()
             }
+            fun sendKey(scanCode: Byte, modifier: Byte) = send(
+                byteArrayOf(modifier, 0x00, scanCode, 0x00, 0x00, 0x00, 0x00, 0x00),
+                "Could not send key"
+            )
             try {
+                repeat(WAKE_REPORTS) {
+                    if (typingCancelled) return@repeat
+                    hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8))
+                    Thread.sleep(WAKE_INTERVAL_MS)
+                }
+
                 TypingEngine(
                     keyDown = { ch ->
                         val pair = KEY_MAP[ch]
@@ -679,9 +705,7 @@ class BluetoothHidService(
                         val (scanCode, modifier) = CONTROL_KEY_MAP.getValue(key)
                         sendKey(scanCode, modifier)
                     },
-                    keyUp = {
-                        check(hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8))) { "Could not release key" }
-                    },
+                    keyUp = { send(ByteArray(8), "Could not release key") },
                     isCancelled = { typingCancelled || connectedDevice != device }
                 ).type(text, options)
             } catch (e: InterruptedException) {

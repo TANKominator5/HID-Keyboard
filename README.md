@@ -16,6 +16,9 @@ If the PC does not accept the keyboard, the pairing is out of date: one side for
 or it was made while KeyStream was closed. Remove the phone in the PC's Bluetooth
 settings, then use **Connect to PC → Re-pair**, or unpair on both sides and start again.
 
+Typing starts about half a second after START because the Bluetooth link has to wake up
+first; keys sent earlier can be lost.
+
 ## Typing modes
 
 - **Text mode** retains optional letter jitter and word pauses. Jitter applies
