@@ -736,7 +736,12 @@ class BluetoothHidService(
             mainHandler.post {
                 isTyping = false
                 typingPaused = false
-                statusCallback(error ?: if (connectedDevice != null) STATUS_READY else "Disconnected")
+                // A lost connection matters more than the send error it caused.
+                statusCallback(when {
+                    connectedDevice != null -> error ?: STATUS_READY
+                    bluetoothAdapter?.isEnabled != true -> STATUS_BLUETOOTH_OFF
+                    else -> "Disconnected"
+                })
             }
         }
     }
