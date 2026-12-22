@@ -122,6 +122,16 @@ class MainActivity : FlutterActivity() {
                         result.success("Typing...")
                     }
 
+                    // ── pauseTyping / resumeTyping ────────────────────────
+                    "pauseTyping" -> {
+                        hidService.pauseTyping()
+                        result.success(null)
+                    }
+                    "resumeTyping" -> {
+                        hidService.resumeTyping()
+                        result.success(null)
+                    }
+
                     // ── stopTyping ────────────────────────────────────────
                     "stopTyping" -> {
                         hidService.stopTyping()

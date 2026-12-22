@@ -126,6 +126,13 @@ class HidKeyboardService {
     }
   }
 
+  /// Pauses after the current character. The native side reports 'Paused'
+  /// through [onStatusChanged], or nothing if typing has already finished.
+  Future<void> pauseTyping() => _channel.invokeMethod<void>('pauseTyping');
+
+  /// Continues a paused typing sequence with the next character.
+  Future<void> resumeTyping() => _channel.invokeMethod<void>('resumeTyping');
+
   /// Immediately stops the current typing sequence.
   Future<String> stopTyping() async {
     try {

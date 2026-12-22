@@ -169,7 +169,7 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
       if (mounted) {
         setState(() {
           _status = status;
-          if (status != 'Typing...') _isTyping = false;
+          if (status != 'Typing...' && status != 'Paused') _isTyping = false;
         });
       }
     };
@@ -345,7 +345,8 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
   @override
   Widget build(BuildContext context) {
     final charCount = _textController.text.length;
-    final isPaired = _status == 'Paired & Ready' || _status == 'Typing...';
+    final isPaused = _isTyping && _status == 'Paused';
+    final isPaired = _status == 'Paired & Ready' || _status == 'Typing...' || isPaused;
     final isDisconnected = _status == 'Disconnected';
     final isWaiting = _status.startsWith('Waiting') || _status.startsWith('Registering');
     final isConnecting = _status.startsWith('Connecting') ||
@@ -518,17 +519,41 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
 
             const SizedBox(height: 10),
 
-            // ── STOP button ───────────────────────────────────────────────
+            // ── PAUSE / RESUME and STOP buttons ───────────────────────────
             SizedBox(
               height: 44,
-              child: OutlinedButton(
-                onPressed: _isTyping ? _stopTyping : null,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.red,
-                  side: const BorderSide(color: Colors.red),
-                  textStyle: const TextStyle(fontSize: 16),
-                ),
-                child: const Text('STOP'),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: !_isTyping
+                          ? null
+                          : isPaused
+                              ? _service.resumeTyping
+                              : _service.pauseTyping,
+                      icon: Icon(isPaused ? Icons.play_arrow : Icons.pause),
+                      label: Text(isPaused ? 'RESUME' : 'PAUSE'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: isPaused ? Colors.green : Colors.orange,
+                        side: BorderSide(color: isPaused ? Colors.green : Colors.orange),
+                        textStyle: const TextStyle(fontSize: 16),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: _isTyping ? _stopTyping : null,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.red,
+                        side: const BorderSide(color: Colors.red),
+                        textStyle: const TextStyle(fontSize: 16),
+                      ),
+                      child: const Text('STOP'),
+                    ),
+                  ),
+                ],
               ),
             ),
 
@@ -678,6 +703,7 @@ class _HidKeyboardPageState extends State<HidKeyboardPage>
     if (status.startsWith('Error')) return Colors.red;
     if (status == 'Paired & Ready') return Colors.green;
     if (status == 'Typing...') return Colors.orange;
+    if (status == 'Paused') return Colors.amber.shade800;
     if (status == 'Disconnected') return Colors.red;
     if (status.startsWith('Connecting') ||
         status.startsWith('Device bonded') ||

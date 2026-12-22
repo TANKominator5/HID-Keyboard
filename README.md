@@ -46,6 +46,14 @@ first; keys sent earlier can be lost.
   space-only codebases, or whitespace-sensitive multiline strings. The app does
   not parse the language to decide where tabs are safe.
 
+### Pause and resume
+
+**PAUSE** stops after the current character with every key released, and **RESUME**
+continues with the next one. Typing resumes wherever the PC's cursor is by then, so put
+it back where it was if you clicked elsewhere. In Code mode a pause waits until the
+Enter and auto-indent sequence is complete. Settings stay locked until typing finishes
+or is stopped.
+
 ### Set up the receiving editor
 
 Bluetooth HID cannot read the editor's text, cursor, indentation, or settings.

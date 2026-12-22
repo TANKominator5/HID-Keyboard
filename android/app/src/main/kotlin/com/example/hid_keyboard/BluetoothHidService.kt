@@ -93,6 +93,9 @@ class BluetoothHidService(
         private const val AFTER_BOND_DELAY_MS = 4000L
 
         const val STATUS_BLUETOOTH_OFF = "Error: Bluetooth not enabled"
+        const val STATUS_READY = "Paired & Ready"
+        const val STATUS_TYPING = "Typing..."
+        const val STATUS_PAUSED = "Paused"
         const val STATUS_WAITING = "Waiting for PC to connect…"
         const val STATUS_PAIRING = "Pairing... accept on both the phone and the PC"
         const val STATUS_REFUSED =
@@ -273,6 +276,10 @@ class BluetoothHidService(
 
     // Flag to signal the typing loop to stop.
     @Volatile private var typingCancelled = false
+    @Volatile private var typingPaused = false
+
+    // True from startTyping until its final status is posted (main thread only).
+    private var isTyping = false
 
     // Single-thread executor used for the typing loop so we don't block the main thread.
     private val typingExecutor = Executors.newSingleThreadExecutor()
@@ -381,7 +388,7 @@ class BluetoothHidService(
                     cancelConnect()
                     connectedDevice = device
                     prefs.edit().putString(PREF_LAST_HOST, device.address).apply()
-                    postStatus("Paired & Ready")
+                    postStatus(STATUS_READY)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (connectedDevice?.address == device.address) connectedDevice = null
@@ -561,7 +568,7 @@ class BluetoothHidService(
             return
         }
         if (connectedDevice?.address == address) {
-            postStatus("Paired & Ready")
+            postStatus(currentStatus())
             return
         }
         // The phone can only be plugged into one host at a time.
@@ -662,15 +669,26 @@ class BluetoothHidService(
      * Runs on a background thread so the UI stays responsive.
      */
     fun startTyping(text: String, options: TypingOptions = TypingOptions()) {
+        if (isTyping) return
         val device = connectedDevice ?: run { postStatus("Error: No device connected"); return }
         val hid = hidDevice ?: run { postStatus("Error: HID not ready"); return }
 
         typingCancelled = false
-        postStatus("Typing...")
+        typingPaused = false
+        isTyping = true
+        postStatus(STATUS_TYPING)
 
         typingExecutor.submit {
-            var pacedLeft = PACED_REPORTS
+            var pacedLeft = 0
             var lastSentAt = 0L
+            fun wakeLink() {
+                repeat(WAKE_REPORTS) {
+                    if (typingCancelled) return
+                    hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8))
+                    Thread.sleep(WAKE_INTERVAL_MS)
+                }
+                pacedLeft = PACED_REPORTS
+            }
             fun send(report: ByteArray, error: String) {
                 if (pacedLeft > 0) {
                     pacedLeft--
@@ -684,13 +702,9 @@ class BluetoothHidService(
                 byteArrayOf(modifier, 0x00, scanCode, 0x00, 0x00, 0x00, 0x00, 0x00),
                 "Could not send key"
             )
+            var error: String? = null
             try {
-                repeat(WAKE_REPORTS) {
-                    if (typingCancelled) return@repeat
-                    hid.sendReport(device, REPORT_ID.toInt(), ByteArray(8))
-                    Thread.sleep(WAKE_INTERVAL_MS)
-                }
-
+                wakeLink()
                 TypingEngine(
                     keyDown = { ch ->
                         val pair = KEY_MAP[ch]
@@ -706,24 +720,39 @@ class BluetoothHidService(
                         sendKey(scanCode, modifier)
                     },
                     keyUp = { send(ByteArray(8), "Could not release key") },
-                    isCancelled = { typingCancelled || connectedDevice != device }
+                    isCancelled = { typingCancelled || connectedDevice != device },
+                    isPaused = { typingPaused },
+                    onResume = ::wakeLink // The link falls asleep during a pause.
                 ).type(text, options)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             } catch (e: Exception) {
                 Log.e(TAG, "Typing error", e)
-                postStatus("Error: ${e.message}")
-                return@submit
+                error = "Error: ${e.message}"
             }
 
-            // After typing loop ends (completed or cancelled), restore correct status.
-            // The connection is still alive – report "Paired & Ready".
-            if (connectedDevice != null) {
-                postStatus("Paired & Ready")
-            } else {
-                postStatus("Disconnected")
+            // Completed, stopped or failed. Clear isTyping together with the final
+            // status, so a late pause can never leave the app showing "Paused".
+            mainHandler.post {
+                isTyping = false
+                typingPaused = false
+                statusCallback(error ?: if (connectedDevice != null) STATUS_READY else "Disconnected")
             }
         }
+    }
+
+    /** Pauses after the current character, with every key released. */
+    fun pauseTyping() {
+        if (!isTyping || typingPaused || typingCancelled) return
+        typingPaused = true
+        postStatus(STATUS_PAUSED)
+    }
+
+    /** Continues with the next character, wherever the PC's cursor is now. */
+    fun resumeTyping() {
+        if (!isTyping || !typingPaused) return
+        typingPaused = false
+        postStatus(STATUS_TYPING)
     }
 
     /**
@@ -743,7 +772,8 @@ class BluetoothHidService(
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) return STATUS_BLUETOOTH_OFF
         if (!isRegistered) return "Initialising..."
-        return if (connectedDevice != null) "Paired & Ready" else STATUS_WAITING
+        if (connectedDevice == null) return STATUS_WAITING
+        return if (!isTyping) STATUS_READY else if (typingPaused) STATUS_PAUSED else STATUS_TYPING
     }
 
     private fun postStatus(s: String) = mainHandler.post { statusCallback(s) }
