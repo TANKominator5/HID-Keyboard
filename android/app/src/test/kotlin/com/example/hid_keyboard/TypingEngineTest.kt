@@ -26,8 +26,12 @@ class TypingEngineTest {
         var time = 0L
         var held: Stroke? = null
         var cancelAt = Long.MAX_VALUE
+        var pauses = listOf<LongRange>()
+        val resumedAt = mutableListOf<Long>()
+        var resumeTakes = 0L
         var interruptSleep = false
         var failKeyDown = false
+        var keyHeldWhilePaused = false
 
         fun type(text: String, options: TypingOptions = TypingOptions()) {
             TypingEngine(
@@ -46,6 +50,12 @@ class TypingEngineTest {
                     held = null
                 },
                 isCancelled = { time >= cancelAt },
+                isPaused = {
+                    val paused = pauses.any { time in it }
+                    if (paused && held != null) keyHeldWhilePaused = true
+                    paused
+                },
+                onResume = { resumedAt += time; time += resumeTakes },
                 sleep = {
                     if (interruptSleep) throw InterruptedException("Interrupted")
                     time += it
@@ -326,6 +336,70 @@ class TypingEngineTest {
         assertTrue(failed)
         assertTrue(keyboard.held == null)
         assertEquals("a", keyboard.output())
+    }
+
+    @Test fun `pause stops between keys and resume continues with the next character`() {
+        val keyboard = RecordingKeyboard()
+        // 25 ms down + 25 ms up per character: the pause starts while 'b' is held.
+        keyboard.pauses = listOf(60L..999L)
+        keyboard.type("abcd")
+        assertEquals("abcd", keyboard.output())
+        assertEquals(75L, keyboard.strokes[1].upAt)
+        assertFalse(keyboard.keyHeldWhilePaused)
+        assertEquals(1, keyboard.resumedAt.size)
+        assertTrue(keyboard.strokes[2].downAt >= 1000L)
+        assertEquals(keyboard.resumedAt.single(), keyboard.strokes[2].downAt)
+    }
+
+    @Test fun `pause before the first key sends nothing until resumed`() {
+        val keyboard = RecordingKeyboard()
+        keyboard.pauses = listOf(0L..499L)
+        keyboard.type("ab")
+        assertEquals("ab", keyboard.output())
+        assertTrue(keyboard.strokes.first().downAt >= 500L)
+    }
+
+    @Test fun `pause never splits the code mode enter sequence`() {
+        val source = "a\n  b\nc"
+        val expected = RecordingKeyboard().apply { type(source, TypingOptions(codeMode = true)) }
+        // Whenever the pause begins, everything around it must be typed unchanged.
+        for (start in 0L..expected.time step 5) {
+            val keyboard = RecordingKeyboard()
+            keyboard.pauses = listOf(start..start + 5000)
+            keyboard.type(source, TypingOptions(codeMode = true))
+            assertEquals(expected.events(), keyboard.events())
+            keyboard.strokes.zipWithNext().filter { (a, b) -> b.downAt - a.upAt > 1000 }
+                .forEach { (a, b) ->
+                    assertTrue("Paused inside Enter sequence: $a → $b",
+                        (a.control == null || a.control == ControlKey.BACKSPACE) && a.ch != '\n')
+                }
+        }
+    }
+
+    @Test fun `stopping while paused ends without typing more`() {
+        val keyboard = RecordingKeyboard()
+        keyboard.pauses = listOf(60L..Long.MAX_VALUE - 1)
+        keyboard.cancelAt = 5000
+        keyboard.type("abcd")
+        assertEquals("ab", keyboard.output())
+        assertTrue(keyboard.resumedAt.isEmpty())
+        assertTrue(keyboard.time <= 5050)
+    }
+
+    @Test fun `pausing again while resuming keeps typing paused`() {
+        val keyboard = RecordingKeyboard()
+        keyboard.resumeTakes = 500
+        keyboard.pauses = listOf(60L..999L, 1200L..2999L)
+        keyboard.type("abc")
+        assertEquals("abc", keyboard.output())
+        assertEquals(2, keyboard.resumedAt.size)
+        assertTrue(keyboard.strokes[2].downAt >= 3000L)
+    }
+
+    @Test fun `typing without a pause never triggers resume`() {
+        val keyboard = RecordingKeyboard()
+        keyboard.type("ab cd")
+        assertTrue(keyboard.resumedAt.isEmpty())
     }
 
     @Test fun `cancelled before typing sends no keys`() {

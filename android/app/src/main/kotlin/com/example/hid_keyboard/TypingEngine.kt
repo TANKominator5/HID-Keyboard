@@ -30,6 +30,9 @@ class TypingEngine(
     private val controlKeyDown: (ControlKey) -> Unit,
     private val keyUp: () -> Unit,
     private val isCancelled: () -> Boolean,
+    private val isPaused: () -> Boolean = { false },
+    /** Runs after a pause ends, before the next key. */
+    private val onResume: () -> Unit = {},
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
     private val random: Random = Random()
 ) {
@@ -38,6 +41,7 @@ class TypingEngine(
         // disable fast indentation to use their normal speed if keys are dropped.
         private const val INDENT_DELAY_MS = 10L
         private const val CANCEL_CHECK_MS = 10L
+        private const val PAUSE_CHECK_MS = 50L
     }
 
     fun type(source: String, options: TypingOptions) {
@@ -53,7 +57,9 @@ class TypingEngine(
         var tokenHasWord = false
 
         for ((index, ch) in text.withIndex()) {
-            if (isCancelled()) return
+            // Only pause here: no key is held, and the multi-key Enter sequence of
+            // Code mode is never left half done.
+            if (!waitWhilePaused()) return
 
             val horizontalSpace = ch == ' ' || ch == '\t'
             val indentation = atLineStart && horizontalSpace
@@ -151,6 +157,19 @@ class TypingEngine(
                 atLineStart = ch == '\n'
             }
         }
+    }
+
+    /** Returns false if typing was cancelled, including during the pause. */
+    private fun waitWhilePaused(): Boolean {
+        while (isPaused()) {
+            while (isPaused()) {
+                if (isCancelled()) return false
+                sleep(PAUSE_CHECK_MS)
+            }
+            if (isCancelled()) return false
+            onResume() // May take a while, so check for another pause afterwards.
+        }
+        return !isCancelled()
     }
 
     private fun waitFor(durationMs: Long): Boolean {
